@@ -89,6 +89,7 @@ public class ShinekoLightThread extends Thread {
                     visitedChunks.clear();
                     
                     // Clear the tasks we have processed
+                    shinekoWorld.shineko$lightUpdatesDone(batchBuffer.size());
                     batchBuffer.clear();
 
                     //noinspection BusyWait

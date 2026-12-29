@@ -11,4 +11,6 @@ public interface ShinekoWorld {
     LinkedTransferQueue<Long> shineko$getVisitedChunks();
 
     ShinekoLightThread shineko$getLightThread();
+
+    void shineko$lightUpdatesDone(int count);
 }
