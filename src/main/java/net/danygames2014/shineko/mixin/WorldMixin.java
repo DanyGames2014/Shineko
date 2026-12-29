@@ -21,8 +21,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.time.ZonedDateTime;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.LinkedTransferQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 
 @Mixin(World.class)
 public abstract class WorldMixin implements ShinekoWorld, StationFlatteningWorld {
@@ -43,6 +45,21 @@ public abstract class WorldMixin implements ShinekoWorld, StationFlatteningWorld
     @Unique
     private final LongArrayList visitedChunksInternal = new LongArrayList(512);
     
+    /** Updates that are queued or being computed. {@code size()} of the queues walks the whole list, so count them. */
+    @Unique
+    private final AtomicInteger pendingUpdates = new AtomicInteger();
+
+    /** The last updates still in {@code lightUpdatesInternal}, which new requests may be merged into. */
+    @Unique
+    private final LightUpdate[] mergeable = new LightUpdate[5];
+
+    @Unique
+    private int oldestMergeable;
+
+    /** The size at which vanilla gives up on its lighting queue. */
+    @Unique
+    private static final int MAX_PENDING_UPDATES = 1000000;
+
     // Light Thread 
     @Unique
     ShinekoLightThread lightThread;
@@ -74,6 +91,20 @@ public abstract class WorldMixin implements ShinekoWorld, StationFlatteningWorld
         return lightThread;
     }
 
+    @Override
+    public void shineko$lightUpdatesDone(int count) {
+        pendingUpdates.addAndGet(-count);
+    }
+
+    /** Hands queued updates to the light thread. They must not be merged into after this. */
+    @Unique
+    private void passLightUpdatesOn() {
+        synchronized (mergeable) {
+            Arrays.fill(mergeable, null);
+            lightUpdatesInternal.drainTo(lightUpdates, Shineko.CONFIG.lightThreadUpdateBatchSize);
+        }
+    }
+
     @Inject(method = "doLightingUpdates", at = @At(value = "HEAD"), cancellable = true)
     public void cancelVanillaLightUpdateProcessing(CallbackInfoReturnable<Boolean> cir) {
         SideUtil.run(() -> {
@@ -103,7 +134,19 @@ public abstract class WorldMixin implements ShinekoWorld, StationFlatteningWorld
             return;
         }
 
-        lightUpdatesInternal.drainTo(lightUpdates, Shineko.CONFIG.lightThreadUpdateBatchSize);
+        passLightUpdatesOn();
+
+        // New terrain asks for updates much faster than they are computed. Dropping them would leave wrong light
+        // behind, so once the backlog is large the game waits for the light thread instead
+        while (pendingUpdates.get() > MAX_PENDING_UPDATES && lightThread != null && lightThread.isAlive()) {
+            try {
+                Thread.sleep(1);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            passLightUpdatesOn();
+        }
 
         // Check the vanilla lighting queue, which should be empty in this case
         if (!this.lightingQueue.isEmpty()) {
@@ -124,12 +167,22 @@ public abstract class WorldMixin implements ShinekoWorld, StationFlatteningWorld
             return;
         }
 
-        if (!this.lightUpdatesInternal.offer(new LightUpdate(type, minX, minY, minZ, maxX, maxY, maxZ))) {
-            Shineko.LOGGER.warn("Failed to queue light update! Queue is full!");
-            if (this.lightUpdatesInternal.size() > 1000000) {
-                Shineko.LOGGER.warn("Over 1,000,000 updates pending! Clearing queue.");
-                this.lightUpdatesInternal.clear();
+        synchronized (mergeable) {
+            // Most requests repeat or touch a box that was just asked for, vanilla merges those the same way
+            if (allowMerge) {
+                for (LightUpdate update : mergeable) {
+                    if (update != null && update.lightType == type && update.expand(minX, minY, minZ, maxX, maxY, maxZ)) {
+                        ci.cancel();
+                        return;
+                    }
+                }
             }
+
+            LightUpdate update = new LightUpdate(type, minX, minY, minZ, maxX, maxY, maxZ);
+            pendingUpdates.incrementAndGet();
+            lightUpdatesInternal.offer(update);
+            mergeable[oldestMergeable] = update;
+            oldestMergeable = (oldestMergeable + 1) % mergeable.length;
         }
 
         ci.cancel();
